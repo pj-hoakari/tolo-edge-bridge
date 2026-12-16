@@ -34,6 +34,7 @@ Edge Bridge Service は WebRTC のシグナリングのみを担い、Service Ga
 | ScheduleEventRegistered（Flow 接点） | ManualInterventionService.RegisterScheduleEvent |
 | CongestionManuallyReported（Flow 接点） | ManualInterventionService.ReportCongestion |
 | QueueManuallyCorrected（Line 所属） | ManualInterventionService.CorrectQueue |
+| RouteDirectionSetByOperator（Flow 接点） | ManualInterventionService.SetRouteDirection |
 
 ## 他コンテキストとの接点
 
