@@ -106,6 +106,7 @@ func (f *fakeSessionBackend) sessionDocuments(ctx context.Context, _ domain.Tena
 	f.sessionListCalls++
 	f.sessionCutoffs = append(f.sessionCutoffs, olderThan)
 	f.sessionListLimits = append(f.sessionListLimits, limit)
+
 	if deadline, ok := ctx.Deadline(); ok {
 		f.sessionDeadline = deadline
 	}
@@ -191,6 +192,7 @@ func (f *fakeSessionBackend) deleteDocuments(_ context.Context, paths []string) 
 			remainingSessions = append(remainingSessions, session)
 		}
 	}
+
 	f.sessions = remainingSessions
 
 	for sessionPath, signals := range f.signals {
@@ -200,6 +202,7 @@ func (f *fakeSessionBackend) deleteDocuments(_ context.Context, paths []string) 
 				remainingSignals = append(remainingSignals, signalPath)
 			}
 		}
+
 		f.signals[sessionPath] = remainingSignals
 	}
 
@@ -409,6 +412,7 @@ func TestCreateSessionChunksCleanupBatches(t *testing.T) {
 	const signalsPerSession = 700
 
 	sessionPath := testSessions + "/old-0"
+
 	signals := make([]string, 0, signalsPerSession)
 	for j := range signalsPerSession {
 		signals = append(signals, fmt.Sprintf("%s/signals/sig-%d", sessionPath, j))
@@ -483,10 +487,13 @@ func TestCreateSessionConcurrentCallsPreserveEachOthersFreshSessions(t *testing.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+
 			<-start
 
 			sessionID, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID)
+
 			ids <- sessionID
+
 			errs <- err
 		}()
 	}

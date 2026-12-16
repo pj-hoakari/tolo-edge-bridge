@@ -228,7 +228,7 @@ func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID 
 
 	documents := make([]sessionDocument, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		documents = append(documents, sessionDocument{id: snapshot.Ref.ID, path: snapshot.Ref.Path})
+		documents = append(documents, sessionDocument{id: snapshot.Ref.ID, path: snapshot.Ref.Path, createdAt: time.Time{}})
 	}
 
 	return documents, nil
