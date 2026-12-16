@@ -21,6 +21,10 @@ const (
 	signalsCollection       = "signals"
 	sessionStatusRequested  = "requested"
 	sessionCleanupBatchSize = 500
+	// staleSessionAge matches the firmware and edge-device mock freshness
+	// threshold: sessions older than 5 minutes are ignored there and are safe
+	// to clean up here. Exactly 5 minutes old is still considered fresh.
+	staleSessionAge = 5 * time.Minute
 )
 
 type sessionDoc struct {
@@ -29,24 +33,34 @@ type sessionDoc struct {
 }
 
 type sessionDocument struct {
-	id   string
-	path string
+	id        string
+	path      string
+	createdAt time.Time
 }
 
 type sessionBackend interface {
 	createSession(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID) (domain.SessionID, error)
 	sessionExists(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, sessionID domain.SessionID) (bool, error)
-	sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID) ([]sessionDocument, error)
+	sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time) ([]sessionDocument, error)
 	signalDocuments(ctx context.Context, sessionPath string) ([]string, error)
 	deleteDocuments(ctx context.Context, paths []string) error
 }
 
 type EdgeRepository struct {
 	backend sessionBackend
+	now     func() time.Time
 }
 
 func NewEdgeRepository(client *gcpfirestore.Client) *EdgeRepository {
-	return &EdgeRepository{backend: firestoreSessionBackend{client: client}}
+	return &EdgeRepository{backend: firestoreSessionBackend{client: client}, now: time.Now}
+}
+
+func (r *EdgeRepository) currentTime() time.Time {
+	if r.now == nil {
+		return time.Now()
+	}
+
+	return r.now()
 }
 
 func (r *EdgeRepository) CreateSession(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID) (domain.SessionID, error) {
@@ -72,14 +86,18 @@ func (r *EdgeRepository) SessionExists(ctx context.Context, tenantID domain.Tena
 	return r.backend.sessionExists(ctx, tenantID, eventID, edgeID, sessionID)
 }
 
-// cleanupStaleSessions deletes the signals and session documents of every
-// session for the edge device except currentSessionID. Signals are collected
-// before the session documents so a partial cleanup never deletes a parent
-// before its children, and writes are split into Firestore-sized batches.
+// cleanupStaleSessions deletes the signals and session documents of sessions
+// for the edge device whose createdAt is older than staleSessionAge. Fresh
+// sessions, including concurrent sessions created by other clients and the
+// newly created currentSessionID, are preserved. Signals are collected before
+// the session documents so a partial cleanup never deletes a parent before its
+// children, and writes are split into Firestore-sized batches.
 func (r *EdgeRepository) cleanupStaleSessions(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, currentSessionID domain.SessionID) error {
-	sessions, err := r.backend.sessionDocuments(ctx, tenantID, eventID, edgeID)
+	cutoff := r.currentTime().Add(-staleSessionAge)
+
+	sessions, err := r.backend.sessionDocuments(ctx, tenantID, eventID, edgeID, cutoff)
 	if err != nil {
-		return fmt.Errorf("list sessions: %w", err)
+		return fmt.Errorf("list stale sessions: %w", err)
 	}
 
 	paths := make([]string, 0, len(sessions))
@@ -138,8 +156,11 @@ func (b firestoreSessionBackend) sessionExists(ctx context.Context, tenantID dom
 	return snapshot.Exists(), nil
 }
 
-func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID) ([]sessionDocument, error) {
-	snapshots, err := b.sessionRef(tenantID, eventID, edgeID).Documents(ctx).GetAll()
+func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time) ([]sessionDocument, error) {
+	snapshots, err := b.sessionRef(tenantID, eventID, edgeID).
+		Where("createdAt", "<", olderThan).
+		Documents(ctx).
+		GetAll()
 	if err != nil {
 		return nil, fmt.Errorf("list session documents: %w", err)
 	}

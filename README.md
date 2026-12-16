@@ -83,7 +83,7 @@ BFF が接続先カメラの `edge_device_id` に束縛して発行した `event
 `IssueFirestoreToken` に渡す。手順は `esp-edge-device/docs/tolo-edge-bridge-20261102.md`
 を参照する。
 
-同じ `edge_device_id` で新しい `RequestConnection` がセッションを作ると、以前のセッション文書とその `signals` サブコレクションは新しいセッションの作成後に削除される。削除は Firestore の 500 書き込み上限以下のバッチで best-effort に行い、失敗しても新しいセッション ID は返し、tenant・event・edge・session とエラーを警告ログに残す。
+`RequestConnection` が新しいセッションを作ると、同じ `edge_device_id` 配下で `createdAt` が 5 分より古いセッション文書とその `signals` サブコレクションだけを新しいセッションの作成後に削除する。ちょうど 5 分前のセッションと、他のクライアントが同時に作成した新鮮なセッションは残す。5 分のしきい値はファームウェアとモックが古いセッションを無視する基準と揃えている。削除は Firestore の 500 書き込み上限以下のバッチで best-effort に行い、失敗しても新しいセッション ID は返し、tenant・event・edge・session とエラーを警告ログに残す。
 
 ### 環境変数
 
