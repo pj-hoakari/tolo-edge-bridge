@@ -27,27 +27,30 @@ const (
 var testNow = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 type fakeSessionBackend struct {
-	mu                sync.Mutex
-	createSessionID   domain.SessionID
-	createIDs         []domain.SessionID
-	createCreatedAt   time.Time
-	persistCreates    bool
-	afterCreate       func()
-	createErr         error
-	createCalls       int
-	sessions          []sessionDocument
-	sessionListErr    error
-	sessionListCalls  int
-	sessionCutoffs    []time.Time
-	sessionListLimits []int
-	sessionDeadline   time.Time
-	signals           map[string][]string
-	signalListErrs    map[string]error
-	signalListCalls   []string
-	signalListLimits  []int
-	deleteBatches     [][]string
-	deleteErr         error
-	deleteErrs        map[string]error
+	mu                  sync.Mutex
+	createSessionID     domain.SessionID
+	createIDs           []domain.SessionID
+	createCreatedAt     time.Time
+	persistCreates      bool
+	afterCreate         func()
+	createErr           error
+	createCalls         int
+	sessionExistsResult bool
+	sessionExistsErr    error
+	sessionExistsArgs   []string
+	sessions            []sessionDocument
+	sessionListErr      error
+	sessionListCalls    int
+	sessionCutoffs      []time.Time
+	sessionListLimits   []int
+	sessionDeadline     time.Time
+	signals             map[string][]string
+	signalListErrs      map[string]error
+	signalListCalls     []string
+	signalListLimits    []int
+	deleteBatches       [][]string
+	deleteErr           error
+	deleteErrs          map[string]error
 }
 
 func (f *fakeSessionBackend) createSession(_ context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID) (domain.SessionID, error) {
@@ -83,8 +86,17 @@ func (f *fakeSessionBackend) createSession(_ context.Context, _ domain.TenantID,
 	return sessionID, nil
 }
 
-func (f *fakeSessionBackend) sessionExists(_ context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID, _ domain.SessionID) (bool, error) {
-	return false, nil
+func (f *fakeSessionBackend) sessionExists(_ context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, sessionID domain.SessionID) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.sessionExistsArgs = append(f.sessionExistsArgs, fmt.Sprintf("%s/%s/%s/%s", tenantID, eventID, edgeID, sessionID))
+
+	if f.sessionExistsErr != nil {
+		return false, f.sessionExistsErr
+	}
+
+	return f.sessionExistsResult, nil
 }
 
 func (f *fakeSessionBackend) sessionDocuments(ctx context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID, olderThan time.Time, limit int) ([]sessionDocument, error) {
@@ -624,8 +636,6 @@ func TestCreateSessionDefersStaleSessionsWhenSignalBudgetExhausted(t *testing.T)
 }
 
 func TestCreateSessionSkipsStaleSessionWithTooManySignals(t *testing.T) {
-	t.Parallel()
-
 	big := testSessions + "/big"
 	small := testSessions + "/small"
 
@@ -825,8 +835,6 @@ func TestCreateSessionContinuesAfterPerSessionFailureAndRetriesLater(t *testing.
 }
 
 func TestCreateSessionReturnsNewSessionWhenListingStaleSessionsFails(t *testing.T) {
-	t.Parallel()
-
 	logs := captureLog(t)
 	backend := newStaleSessionsBackend()
 	backend.sessionListErr = errors.New("session list unavailable")
@@ -921,6 +929,64 @@ func TestCreateSessionPropagatesCreateErrorWithoutCleanup(t *testing.T) {
 	if backend.sessionListCalls != 0 {
 		t.Errorf("sessionListCalls = %d, want 0", backend.sessionListCalls)
 	}
+}
+
+func TestSessionExistsDelegatesToBackend(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exists", func(t *testing.T) {
+		t.Parallel()
+
+		backend := &fakeSessionBackend{sessionExistsResult: true}
+		repo := newTestRepository(backend)
+
+		exists, err := repo.SessionExists(context.Background(), testTenantID, testEventID, testEdgeID, domain.SessionID("session-1"))
+		if err != nil {
+			t.Fatalf("SessionExists() error = %v", err)
+		}
+
+		if !exists {
+			t.Error("SessionExists() = false, want true")
+		}
+
+		wantArgs := []string{"tenant-1/event-1/edge-1/session-1"}
+		if fmt.Sprint(backend.sessionExistsArgs) != fmt.Sprint(wantArgs) {
+			t.Errorf("sessionExistsArgs = %v, want %v", backend.sessionExistsArgs, wantArgs)
+		}
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		t.Parallel()
+
+		backend := &fakeSessionBackend{}
+		repo := newTestRepository(backend)
+
+		exists, err := repo.SessionExists(context.Background(), testTenantID, testEventID, testEdgeID, domain.SessionID("session-1"))
+		if err != nil {
+			t.Fatalf("SessionExists() error = %v", err)
+		}
+
+		if exists {
+			t.Error("SessionExists() = true, want false")
+		}
+	})
+
+	t.Run("backend error", func(t *testing.T) {
+		t.Parallel()
+
+		wantErr := errors.New("lookup unavailable")
+		backend := &fakeSessionBackend{sessionExistsErr: wantErr}
+		repo := newTestRepository(backend)
+
+		exists, err := repo.SessionExists(context.Background(), testTenantID, testEventID, testEdgeID, domain.SessionID("session-1"))
+		if !errors.Is(err, wantErr) {
+			t.Errorf("SessionExists() error = %v, want %v", err, wantErr)
+		}
+
+		if exists {
+			t.Error("SessionExists() = true, want false on error")
+		}
+	})
 }
 
 func TestFirestoreSessionBackendRejectsOversizedDeleteBatch(t *testing.T) {
