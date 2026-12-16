@@ -2,6 +2,7 @@ package firestore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -25,6 +26,12 @@ const (
 	// threshold: sessions older than 5 minutes are ignored there and are safe
 	// to clean up here. Exactly 5 minutes old is still considered fresh.
 	staleSessionAge = 5 * time.Minute
+	// Cleanup work is bounded per request so a large backlog of stale sessions
+	// cannot make RequestConnection slow or unbounded. Any remaining stale
+	// sessions are left for a later RequestConnection call.
+	sessionCleanupMaxSessions       = 10
+	sessionCleanupMaxSignalsPerCall = 1000
+	sessionCleanupTimeout           = 10 * time.Second
 )
 
 type sessionDoc struct {
@@ -41,8 +48,8 @@ type sessionDocument struct {
 type sessionBackend interface {
 	createSession(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID) (domain.SessionID, error)
 	sessionExists(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, sessionID domain.SessionID) (bool, error)
-	sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time) ([]sessionDocument, error)
-	signalDocuments(ctx context.Context, sessionPath string) ([]string, error)
+	sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time, limit int) ([]sessionDocument, error)
+	signalDocuments(ctx context.Context, sessionPath string, limit int) ([]string, error)
 	deleteDocuments(ctx context.Context, paths []string) error
 }
 
@@ -86,45 +93,97 @@ func (r *EdgeRepository) SessionExists(ctx context.Context, tenantID domain.Tena
 	return r.backend.sessionExists(ctx, tenantID, eventID, edgeID, sessionID)
 }
 
-// cleanupStaleSessions deletes the signals and session documents of sessions
-// for the edge device whose createdAt is older than staleSessionAge. Fresh
-// sessions, including concurrent sessions created by other clients and the
-// newly created currentSessionID, are preserved. Signals are collected before
-// the session documents so a partial cleanup never deletes a parent before its
-// children, and writes are split into Firestore-sized batches.
+// cleanupStaleSessions deletes the signals and session documents of up to
+// sessionCleanupMaxSessions sessions for the edge device whose createdAt is
+// older than staleSessionAge, oldest first. Fresh sessions, including
+// concurrent sessions created by other clients and the newly created
+// currentSessionID, are preserved. Work is bounded per call (sessions, signal
+// documents, batch writes, and timeout) and remaining stale sessions are left
+// for a later call.
+//
+// Each stale session is cleaned independently: its signals are deleted in
+// batches before its session document, and the session document is never
+// deleted if listing or deleting any of its signals failed. A failure on one
+// session is logged and reported while the other eligible sessions continue.
 func (r *EdgeRepository) cleanupStaleSessions(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, currentSessionID domain.SessionID) error {
+	ctx, cancel := context.WithTimeout(ctx, sessionCleanupTimeout)
+	defer cancel()
+
 	cutoff := r.currentTime().Add(-staleSessionAge)
 
-	sessions, err := r.backend.sessionDocuments(ctx, tenantID, eventID, edgeID, cutoff)
+	sessions, err := r.backend.sessionDocuments(ctx, tenantID, eventID, edgeID, cutoff, sessionCleanupMaxSessions)
 	if err != nil {
 		return fmt.Errorf("list stale sessions: %w", err)
 	}
 
-	paths := make([]string, 0, len(sessions))
-	staleSessions := make([]string, 0, len(sessions))
+	var failures []error
+
+	remainingSignals := sessionCleanupMaxSignalsPerCall
 
 	for _, session := range sessions {
 		if session.id == string(currentSessionID) {
 			continue
 		}
 
-		signals, err := r.backend.signalDocuments(ctx, session.path)
-		if err != nil {
-			return fmt.Errorf("list signals for session %q: %w", session.id, err)
+		if remainingSignals <= 0 {
+			break
 		}
 
-		paths = append(paths, signals...)
-		staleSessions = append(staleSessions, session.path)
+		err := r.cleanupStaleSession(ctx, tenantID, eventID, edgeID, session, &remainingSignals)
+		if err == nil {
+			continue
+		}
+
+		if errors.Is(err, errCleanupDeferred) {
+			// Leave this session and the rest for the next RequestConnection.
+			break
+		}
+
+		slog.WarnContext(ctx, "cleaning up stale signaling session failed",
+			"tenant_id", string(tenantID),
+			"event_id", string(eventID),
+			"edge_device_id", string(edgeID),
+			"session_id", session.id,
+			"error", err,
+		)
+		failures = append(failures, fmt.Errorf("session %q: %w", session.id, err))
 	}
 
-	paths = append(paths, staleSessions...)
+	if len(failures) > 0 {
+		return fmt.Errorf("failed to clean up %d stale sessions: %w", len(failures), errors.Join(failures...))
+	}
 
-	for start := 0; start < len(paths); start += sessionCleanupBatchSize {
-		end := min(start+sessionCleanupBatchSize, len(paths))
-		if err := r.backend.deleteDocuments(ctx, paths[start:end]); err != nil {
-			return fmt.Errorf("delete stale sessions and signals: %w", err)
+	return nil
+}
+
+var errCleanupDeferred = errors.New("stale session cleanup deferred to a later call")
+
+func (r *EdgeRepository) cleanupStaleSession(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, session sessionDocument, remainingSignals *int) error {
+	signals, err := r.backend.signalDocuments(ctx, session.path, sessionCleanupMaxSignalsPerCall+1)
+	if err != nil {
+		return fmt.Errorf("list signals: %w", err)
+	}
+
+	if len(signals) > sessionCleanupMaxSignalsPerCall {
+		return fmt.Errorf("session has more than %d signals", sessionCleanupMaxSignalsPerCall)
+	}
+
+	if len(signals) > *remainingSignals {
+		return errCleanupDeferred
+	}
+
+	for start := 0; start < len(signals); start += sessionCleanupBatchSize {
+		end := min(start+sessionCleanupBatchSize, len(signals))
+		if err := r.backend.deleteDocuments(ctx, signals[start:end]); err != nil {
+			return fmt.Errorf("delete signals: %w", err)
 		}
 	}
+
+	if err := r.backend.deleteDocuments(ctx, []string{session.path}); err != nil {
+		return fmt.Errorf("delete session document: %w", err)
+	}
+
+	*remainingSignals -= len(signals)
 
 	return nil
 }
@@ -156,9 +215,11 @@ func (b firestoreSessionBackend) sessionExists(ctx context.Context, tenantID dom
 	return snapshot.Exists(), nil
 }
 
-func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time) ([]sessionDocument, error) {
+func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID domain.TenantID, eventID domain.EventID, edgeID domain.EdgeID, olderThan time.Time, limit int) ([]sessionDocument, error) {
 	snapshots, err := b.sessionRef(tenantID, eventID, edgeID).
 		Where("createdAt", "<", olderThan).
+		OrderBy("createdAt", gcpfirestore.Asc).
+		Limit(limit).
 		Documents(ctx).
 		GetAll()
 	if err != nil {
@@ -173,8 +234,11 @@ func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID 
 	return documents, nil
 }
 
-func (b firestoreSessionBackend) signalDocuments(ctx context.Context, sessionPath string) ([]string, error) {
-	snapshots, err := b.client.Doc(sessionPath).Collection(signalsCollection).Documents(ctx).GetAll()
+func (b firestoreSessionBackend) signalDocuments(ctx context.Context, sessionPath string, limit int) ([]string, error) {
+	snapshots, err := b.client.Doc(sessionPath).Collection(signalsCollection).
+		Limit(limit).
+		Documents(ctx).
+		GetAll()
 	if err != nil {
 		return nil, fmt.Errorf("list signal documents: %w", err)
 	}

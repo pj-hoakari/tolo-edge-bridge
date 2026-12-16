@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -26,23 +27,27 @@ const (
 var testNow = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 type fakeSessionBackend struct {
-	mu               sync.Mutex
-	createSessionID  domain.SessionID
-	createIDs        []domain.SessionID
-	createCreatedAt  time.Time
-	persistCreates   bool
-	afterCreate      func()
-	createErr        error
-	createCalls      int
-	sessions         []sessionDocument
-	sessionListErr   error
-	sessionListCalls int
-	sessionCutoffs   []time.Time
-	signals          map[string][]string
-	signalListErrs   map[string]error
-	signalListCalls  []string
-	deleteBatches    [][]string
-	deleteErr        error
+	mu                sync.Mutex
+	createSessionID   domain.SessionID
+	createIDs         []domain.SessionID
+	createCreatedAt   time.Time
+	persistCreates    bool
+	afterCreate       func()
+	createErr         error
+	createCalls       int
+	sessions          []sessionDocument
+	sessionListErr    error
+	sessionListCalls  int
+	sessionCutoffs    []time.Time
+	sessionListLimits []int
+	sessionDeadline   time.Time
+	signals           map[string][]string
+	signalListErrs    map[string]error
+	signalListCalls   []string
+	signalListLimits  []int
+	deleteBatches     [][]string
+	deleteErr         error
+	deleteErrs        map[string]error
 }
 
 func (f *fakeSessionBackend) createSession(_ context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID) (domain.SessionID, error) {
@@ -82,12 +87,16 @@ func (f *fakeSessionBackend) sessionExists(_ context.Context, _ domain.TenantID,
 	return false, nil
 }
 
-func (f *fakeSessionBackend) sessionDocuments(_ context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID, olderThan time.Time) ([]sessionDocument, error) {
+func (f *fakeSessionBackend) sessionDocuments(ctx context.Context, _ domain.TenantID, _ domain.EventID, _ domain.EdgeID, olderThan time.Time, limit int) ([]sessionDocument, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.sessionListCalls++
 	f.sessionCutoffs = append(f.sessionCutoffs, olderThan)
+	f.sessionListLimits = append(f.sessionListLimits, limit)
+	if deadline, ok := ctx.Deadline(); ok {
+		f.sessionDeadline = deadline
+	}
 
 	if f.sessionListErr != nil {
 		return nil, f.sessionListErr
@@ -104,20 +113,34 @@ func (f *fakeSessionBackend) sessionDocuments(_ context.Context, _ domain.Tenant
 		stale = append(stale, session)
 	}
 
+	sort.SliceStable(stale, func(i, j int) bool {
+		return stale[i].createdAt.Before(stale[j].createdAt)
+	})
+
+	if len(stale) > limit {
+		stale = stale[:limit]
+	}
+
 	return stale, nil
 }
 
-func (f *fakeSessionBackend) signalDocuments(_ context.Context, sessionPath string) ([]string, error) {
+func (f *fakeSessionBackend) signalDocuments(_ context.Context, sessionPath string, limit int) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.signalListCalls = append(f.signalListCalls, sessionPath)
+	f.signalListLimits = append(f.signalListLimits, limit)
 
 	if err := f.signalListErrs[sessionPath]; err != nil {
 		return nil, err
 	}
 
-	return f.signals[sessionPath], nil
+	signals := f.signals[sessionPath]
+	if len(signals) > limit {
+		signals = signals[:limit]
+	}
+
+	return append([]string(nil), signals...), nil
 }
 
 func (f *fakeSessionBackend) deleteDocuments(_ context.Context, paths []string) error {
@@ -130,7 +153,45 @@ func (f *fakeSessionBackend) deleteDocuments(_ context.Context, paths []string) 
 
 	f.deleteBatches = append(f.deleteBatches, append([]string(nil), paths...))
 
-	return f.deleteErr
+	err := f.deleteErr
+	if err == nil {
+		for _, path := range paths {
+			if pathErr := f.deleteErrs[path]; pathErr != nil {
+				err = pathErr
+
+				break
+			}
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	deleted := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		deleted[path] = true
+	}
+
+	remainingSessions := f.sessions[:0]
+	for _, session := range f.sessions {
+		if !deleted[session.path] {
+			remainingSessions = append(remainingSessions, session)
+		}
+	}
+	f.sessions = remainingSessions
+
+	for sessionPath, signals := range f.signals {
+		remainingSignals := signals[:0]
+		for _, signalPath := range signals {
+			if !deleted[signalPath] {
+				remainingSignals = append(remainingSignals, signalPath)
+			}
+		}
+		f.signals[sessionPath] = remainingSignals
+	}
+
+	return nil
 }
 
 func (f *fakeSessionBackend) snapshotDeleteBatches() [][]string {
@@ -143,6 +204,27 @@ func (f *fakeSessionBackend) snapshotDeleteBatches() [][]string {
 	}
 
 	return batches
+}
+
+func (f *fakeSessionBackend) remainingSessionIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	ids := make([]string, 0, len(f.sessions))
+	for _, session := range f.sessions {
+		ids = append(ids, session.id)
+	}
+
+	sort.Strings(ids)
+
+	return ids
+}
+
+func (f *fakeSessionBackend) signalListCallsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.signalListCalls...)
 }
 
 func newTestRepository(backend sessionBackend) *EdgeRepository {
@@ -203,13 +285,15 @@ func TestCreateSessionDeletesOnlyStaleSessionsAndSignals(t *testing.T) {
 		t.Errorf("CreateSession() = %q, want %q", sessionID, want)
 	}
 
-	wantBatches := [][]string{{
-		testSessions + "/old-a/signals/sig-1",
-		testSessions + "/old-a/signals/sig-2",
-		testSessions + "/old-b/signals/sig-3",
-		testSessions + "/old-a",
-		testSessions + "/old-b",
-	}}
+	wantBatches := [][]string{
+		{
+			testSessions + "/old-a/signals/sig-1",
+			testSessions + "/old-a/signals/sig-2",
+		},
+		{testSessions + "/old-a"},
+		{testSessions + "/old-b/signals/sig-3"},
+		{testSessions + "/old-b"},
+	}
 	if got := fmt.Sprint(backend.snapshotDeleteBatches()); got != fmt.Sprint(wantBatches) {
 		t.Errorf("deleteBatches = %s, want %v", got, wantBatches)
 	}
@@ -218,12 +302,24 @@ func TestCreateSessionDeletesOnlyStaleSessionsAndSignals(t *testing.T) {
 	// the session with a missing createdAt, and the newly created session must
 	// not have their signals listed or deleted.
 	wantSignalCalls := []string{testSessions + "/old-a", testSessions + "/old-b"}
-	if fmt.Sprint(backend.signalListCalls) != fmt.Sprint(wantSignalCalls) {
-		t.Errorf("signalListCalls = %v, want %v", backend.signalListCalls, wantSignalCalls)
+	if fmt.Sprint(backend.signalListCallsSnapshot()) != fmt.Sprint(wantSignalCalls) {
+		t.Errorf("signalListCalls = %v, want %v", backend.signalListCallsSnapshot(), wantSignalCalls)
 	}
 
 	if len(backend.sessionCutoffs) != 1 || !backend.sessionCutoffs[0].Equal(testNow.Add(-staleSessionAge)) {
 		t.Errorf("session cutoffs = %v, want [%v]", backend.sessionCutoffs, testNow.Add(-staleSessionAge))
+	}
+
+	if len(backend.sessionListLimits) != 1 || backend.sessionListLimits[0] != sessionCleanupMaxSessions {
+		t.Errorf("session list limits = %v, want [%d]", backend.sessionListLimits, sessionCleanupMaxSessions)
+	}
+
+	if backend.sessionDeadline.IsZero() {
+		t.Error("session list context has no deadline, want bounded cleanup timeout")
+	}
+
+	if got, want := fmt.Sprint(backend.remainingSessionIDs()), fmt.Sprint([]string{"boundary-session", "fresh-other", "missing-created-at", "new-session"}); got != want {
+		t.Errorf("remaining sessions = %s, want %s", got, want)
 	}
 }
 
@@ -250,17 +346,17 @@ func TestCreateSessionBoundaryPreservesSessionExactlyFiveMinutesOld(t *testing.T
 		t.Fatalf("CreateSession() error = %v", err)
 	}
 
-	wantBatches := [][]string{{
-		stale + "/signals/sig-1",
-		stale,
-	}}
+	wantBatches := [][]string{
+		{stale + "/signals/sig-1"},
+		{stale},
+	}
 	if got := fmt.Sprint(backend.snapshotDeleteBatches()); got != fmt.Sprint(wantBatches) {
 		t.Errorf("deleteBatches = %s, want %v", got, wantBatches)
 	}
 
 	wantSignalCalls := []string{stale}
-	if fmt.Sprint(backend.signalListCalls) != fmt.Sprint(wantSignalCalls) {
-		t.Errorf("signalListCalls = %v, want %v", backend.signalListCalls, wantSignalCalls)
+	if fmt.Sprint(backend.signalListCallsSnapshot()) != fmt.Sprint(wantSignalCalls) {
+		t.Errorf("signalListCalls = %v, want %v", backend.signalListCallsSnapshot(), wantSignalCalls)
 	}
 }
 
@@ -298,45 +394,26 @@ func TestCreateSessionKeepsOnlyNewSessionWhenNoStaleSessionsExist(t *testing.T) 
 func TestCreateSessionChunksCleanupBatches(t *testing.T) {
 	t.Parallel()
 
-	const (
-		oldSessionCount   = 3
-		signalsPerSession = 400
-	)
+	const signalsPerSession = 700
+
+	sessionPath := testSessions + "/old-0"
+	signals := make([]string, 0, signalsPerSession)
+	for j := range signalsPerSession {
+		signals = append(signals, fmt.Sprintf("%s/signals/sig-%d", sessionPath, j))
+	}
+
+	wantPaths := append(append([]string(nil), signals...), sessionPath)
 
 	backend := &fakeSessionBackend{
 		createSessionID: "new-session",
-		signals:         map[string][]string{},
+		sessions: []sessionDocument{
+			{id: "old-0", path: sessionPath, createdAt: testNow.Add(-10 * time.Minute)},
+			{id: "new-session", path: testSessions + "/new-session", createdAt: testNow},
+		},
+		signals: map[string][]string{
+			sessionPath: signals,
+		},
 	}
-
-	wantPaths := make([]string, 0, oldSessionCount*signalsPerSession+oldSessionCount)
-
-	for i := range oldSessionCount {
-		sessionPath := fmt.Sprintf("%s/old-%d", testSessions, i)
-		backend.sessions = append(backend.sessions, sessionDocument{
-			id:        fmt.Sprintf("old-%d", i),
-			path:      sessionPath,
-			createdAt: testNow.Add(-10 * time.Minute),
-		})
-
-		signals := make([]string, 0, signalsPerSession)
-		for j := range signalsPerSession {
-			signals = append(signals, fmt.Sprintf("%s/signals/sig-%d", sessionPath, j))
-		}
-
-		backend.signals[sessionPath] = signals
-		wantPaths = append(wantPaths, signals...)
-	}
-
-	backend.sessions = append(backend.sessions, sessionDocument{
-		id:        "new-session",
-		path:      testSessions + "/new-session",
-		createdAt: testNow,
-	})
-
-	for i := range oldSessionCount {
-		wantPaths = append(wantPaths, fmt.Sprintf("%s/old-%d", testSessions, i))
-	}
-
 	repo := newTestRepository(backend)
 
 	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
@@ -348,7 +425,7 @@ func TestCreateSessionChunksCleanupBatches(t *testing.T) {
 		t.Fatalf("delete batch count = %d, want %d", got, want)
 	}
 
-	wantSizes := []int{500, 500, 203}
+	wantSizes := []int{500, 200, 1}
 	gotPaths := make([]string, 0, len(wantPaths))
 
 	for i, batch := range batches {
@@ -431,38 +508,237 @@ func TestCreateSessionConcurrentCallsPreserveEachOthersFreshSessions(t *testing.
 	}
 }
 
-func TestCreateSessionReturnsNewSessionWhenCleanupFails(t *testing.T) {
+func TestCreateSessionBoundsStaleSessionsPerCall(t *testing.T) {
+	t.Parallel()
+
+	backend := &fakeSessionBackend{
+		createSessionID: "new-session",
+		signals:         map[string][]string{},
+	}
+
+	for i := range sessionCleanupMaxSessions + 2 {
+		sessionPath := fmt.Sprintf("%s/old-%02d", testSessions, i)
+		backend.sessions = append(backend.sessions, sessionDocument{
+			id:        fmt.Sprintf("old-%02d", i),
+			path:      sessionPath,
+			createdAt: testNow.Add(-time.Duration(30-i) * time.Minute),
+		})
+	}
+
+	repo := newTestRepository(backend)
+
+	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+
+	wantSignalCalls := make([]string, 0, sessionCleanupMaxSessions)
+	for i := range sessionCleanupMaxSessions {
+		wantSignalCalls = append(wantSignalCalls, fmt.Sprintf("%s/old-%02d", testSessions, i))
+	}
+
+	if got := fmt.Sprint(backend.signalListCallsSnapshot()); got != fmt.Sprint(wantSignalCalls) {
+		t.Errorf("signalListCalls = %s, want %v", got, wantSignalCalls)
+	}
+
+	// These stale sessions have no signals, so each cleanup deletes only its
+	// session document.
+	if got, want := len(backend.snapshotDeleteBatches()), sessionCleanupMaxSessions; got != want {
+		t.Errorf("delete batch count = %d, want %d", got, want)
+	}
+
+	if got, want := fmt.Sprint(backend.remainingSessionIDs()), fmt.Sprint([]string{"old-10", "old-11"}); got != want {
+		t.Errorf("remaining sessions after first call = %s, want %s", got, want)
+	}
+
+	// Remaining stale sessions are left for a later RequestConnection call.
+	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+		t.Fatalf("second CreateSession() error = %v", err)
+	}
+
+	if got := backend.remainingSessionIDs(); len(got) != 0 {
+		t.Errorf("remaining sessions after second call = %v, want none", got)
+	}
+}
+
+func TestCreateSessionDefersStaleSessionsWhenSignalBudgetExhausted(t *testing.T) {
+	t.Parallel()
+
+	const signalsPerSession = 400
+
+	backend := &fakeSessionBackend{
+		createSessionID: "new-session",
+		signals:         map[string][]string{},
+	}
+
+	for i := range 3 {
+		sessionPath := fmt.Sprintf("%s/old-%d", testSessions, i)
+		backend.sessions = append(backend.sessions, sessionDocument{
+			id:        fmt.Sprintf("old-%d", i),
+			path:      sessionPath,
+			createdAt: testNow.Add(-time.Duration(30-i) * time.Minute),
+		})
+
+		signals := make([]string, 0, signalsPerSession)
+		for j := range signalsPerSession {
+			signals = append(signals, fmt.Sprintf("%s/signals/sig-%d", sessionPath, j))
+		}
+
+		backend.signals[sessionPath] = signals
+	}
+
+	repo := newTestRepository(backend)
+
+	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+
+	// The first two sessions use 800 of the 1000-signal budget. The third
+	// session does not fit in the remaining 200 and is deferred intact.
+	batches := backend.snapshotDeleteBatches()
+	if got, want := len(batches), 4; got != want {
+		t.Fatalf("delete batch count = %d, want %d", got, want)
+	}
+
+	wantSizes := []int{400, 1, 400, 1}
+	for i, batch := range batches {
+		if got, want := len(batch), wantSizes[i]; got != want {
+			t.Errorf("batch %d size = %d, want %d", i, got, want)
+		}
+	}
+
+	if got, want := fmt.Sprint(backend.remainingSessionIDs()), fmt.Sprint([]string{"old-2"}); got != want {
+		t.Errorf("remaining sessions = %s, want %s", got, want)
+	}
+
+	if got := len(backend.signals[testSessions+"/old-2"]); got != signalsPerSession {
+		t.Errorf("deferred session signals were modified: %d signals remain, want %d", got, signalsPerSession)
+	}
+
+	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+		t.Fatalf("second CreateSession() error = %v", err)
+	}
+
+	if got := backend.remainingSessionIDs(); len(got) != 0 {
+		t.Errorf("remaining sessions after second call = %v, want none", got)
+	}
+}
+
+func TestCreateSessionSkipsStaleSessionWithTooManySignals(t *testing.T) {
+	t.Parallel()
+
+	big := testSessions + "/big"
+	small := testSessions + "/small"
+
+	bigSignals := make([]string, 0, sessionCleanupMaxSignalsPerCall+1)
+	for i := range sessionCleanupMaxSignalsPerCall + 1 {
+		bigSignals = append(bigSignals, fmt.Sprintf("%s/signals/sig-%d", big, i))
+	}
+
+	backend := &fakeSessionBackend{
+		createSessionID: "new-session",
+		sessions: []sessionDocument{
+			{id: "big", path: big, createdAt: testNow.Add(-10 * time.Minute)},
+			{id: "small", path: small, createdAt: testNow.Add(-6 * time.Minute)},
+		},
+		signals: map[string][]string{
+			big:   bigSignals,
+			small: {small + "/signals/sig-1"},
+		},
+	}
+	logs := captureLog(t)
+	repo := newTestRepository(backend)
+
+	sessionID, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID)
+	if err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+
+	if want := domain.SessionID("new-session"); sessionID != want {
+		t.Errorf("CreateSession() = %q, want %q", sessionID, want)
+	}
+
+	wantBatches := [][]string{
+		{small + "/signals/sig-1"},
+		{small},
+	}
+	if got := fmt.Sprint(backend.snapshotDeleteBatches()); got != fmt.Sprint(wantBatches) {
+		t.Errorf("deleteBatches = %s, want %v", got, wantBatches)
+	}
+
+	if got, want := fmt.Sprint(backend.remainingSessionIDs()), fmt.Sprint([]string{"big"}); got != want {
+		t.Errorf("remaining sessions = %s, want %s", got, want)
+	}
+
+	entries := decodeLogEntries(t, logs)
+
+	perSession := findLogEntry(t, entries, "cleaning up stale signaling session failed")
+	if got, want := perSession["session_id"], "big"; got != want {
+		t.Errorf("per-session warning session_id = %v, want %q", got, want)
+	}
+
+	if got, _ := perSession["error"].(string); !strings.Contains(got, "more than 1000 signals") {
+		t.Errorf("per-session warning error = %q, want it to mention the signal limit", got)
+	}
+
+	aggregate := findLogEntry(t, entries, "cleaning up stale signaling sessions failed")
+	if got, want := aggregate["session_id"], "new-session"; got != want {
+		t.Errorf("aggregate warning session_id = %v, want %q", got, want)
+	}
+
+	if got, _ := aggregate["error"].(string); !strings.Contains(got, `session "big"`) {
+		t.Errorf("aggregate warning error = %q, want it to mention session big", got)
+	}
+}
+
+func TestCreateSessionContinuesAfterPerSessionFailureAndRetriesLater(t *testing.T) {
+	oldA := testSessions + "/old-a"
+	oldB := testSessions + "/old-b"
+
 	tests := []struct {
 		name            string
 		configure       func(*fakeSessionBackend)
 		wantErrContains string
-		wantDeleteCalls int
+		wantBatches     [][]string
+		wantOldBSignals int
 	}{
-		{
-			name: "list sessions fails",
-			configure: func(f *fakeSessionBackend) {
-				f.sessionListErr = errors.New("session list unavailable")
-			},
-			wantErrContains: "session list unavailable",
-			wantDeleteCalls: 0,
-		},
 		{
 			name: "list signals fails",
 			configure: func(f *fakeSessionBackend) {
-				f.signalListErrs = map[string]error{
-					testSessions + "/old-b": errors.New("signal list unavailable"),
-				}
+				f.signalListErrs = map[string]error{oldB: errors.New("signal list unavailable")}
 			},
 			wantErrContains: "signal list unavailable",
-			wantDeleteCalls: 0,
+			wantBatches: [][]string{
+				{oldA + "/signals/sig-1", oldA + "/signals/sig-2"},
+				{oldA},
+			},
+			wantOldBSignals: 1,
 		},
 		{
-			name: "delete batch fails",
+			name: "delete signals fails",
 			configure: func(f *fakeSessionBackend) {
-				f.deleteErr = errors.New("delete unavailable")
+				f.deleteErrs = map[string]error{oldB + "/signals/sig-3": errors.New("delete unavailable")}
 			},
 			wantErrContains: "delete unavailable",
-			wantDeleteCalls: 1,
+			wantBatches: [][]string{
+				{oldA + "/signals/sig-1", oldA + "/signals/sig-2"},
+				{oldA},
+				{oldB + "/signals/sig-3"},
+			},
+			wantOldBSignals: 1,
+		},
+		{
+			name: "delete session document fails",
+			configure: func(f *fakeSessionBackend) {
+				f.deleteErrs = map[string]error{oldB: errors.New("session delete unavailable")}
+			},
+			wantErrContains: "session delete unavailable",
+			wantBatches: [][]string{
+				{oldA + "/signals/sig-1", oldA + "/signals/sig-2"},
+				{oldA},
+				{oldB + "/signals/sig-3"},
+				{oldB},
+			},
+			wantOldBSignals: 0,
 		},
 	}
 
@@ -482,37 +758,151 @@ func TestCreateSessionReturnsNewSessionWhenCleanupFails(t *testing.T) {
 				t.Errorf("CreateSession() = %q, want %q", sessionID, want)
 			}
 
-			if got := len(backend.snapshotDeleteBatches()); got != tt.wantDeleteCalls {
-				t.Errorf("delete batch count = %d, want %d", got, tt.wantDeleteCalls)
+			if got := fmt.Sprint(backend.snapshotDeleteBatches()); got != fmt.Sprint(tt.wantBatches) {
+				t.Errorf("deleteBatches = %s, want %v", got, tt.wantBatches)
 			}
 
-			entry := decodeLogEntry(t, logs)
-
-			if got, want := entry["severity"], "WARNING"; got != want {
-				t.Errorf("severity = %v, want %q", got, want)
+			// old-b's session document must remain while its cleanup failed, so
+			// the next request can retry it.
+			remaining := backend.remainingSessionIDs()
+			if !containsString(remaining, "old-b") {
+				t.Errorf("remaining sessions = %v, want old-b preserved for retry", remaining)
 			}
 
-			if got, want := entry["message"], "cleaning up stale signaling sessions failed"; got != want {
-				t.Errorf("message = %v, want %q", got, want)
+			if containsString(remaining, "old-a") {
+				t.Errorf("remaining sessions = %v, want old-a cleaned", remaining)
 			}
 
-			wantFields := map[string]string{
-				"tenant_id":      string(testTenantID),
-				"event_id":       string(testEventID),
-				"edge_device_id": string(testEdgeID),
-				"session_id":     "new-session",
+			if got := len(backend.signals[oldB]); got != tt.wantOldBSignals {
+				t.Errorf("old-b remaining signals = %d, want %d", got, tt.wantOldBSignals)
 			}
-			for key, want := range wantFields {
-				if got := entry[key]; got != want {
-					t.Errorf("%s = %v, want %q", key, got, want)
+
+			entries := decodeLogEntries(t, logs)
+
+			perSession := findLogEntry(t, entries, "cleaning up stale signaling session failed")
+			if got, want := perSession["session_id"], "old-b"; got != want {
+				t.Errorf("per-session warning session_id = %v, want %q", got, want)
+			}
+
+			if got, want := perSession["edge_device_id"], string(testEdgeID); got != want {
+				t.Errorf("per-session warning edge_device_id = %v, want %q", got, want)
+			}
+
+			if got, _ := perSession["error"].(string); !strings.Contains(got, tt.wantErrContains) {
+				t.Errorf("per-session warning error = %q, want it to contain %q", got, tt.wantErrContains)
+			}
+
+			aggregate := findLogEntry(t, entries, "cleaning up stale signaling sessions failed")
+			if got, want := aggregate["severity"], "WARNING"; got != want {
+				t.Errorf("aggregate severity = %v, want %q", got, want)
+			}
+
+			if got, want := aggregate["session_id"], "new-session"; got != want {
+				t.Errorf("aggregate session_id = %v, want %q", got, want)
+			}
+
+			aggregateErr, _ := aggregate["error"].(string)
+			for _, want := range []string{"failed to clean up 1 stale sessions", `session "old-b"`, tt.wantErrContains} {
+				if !strings.Contains(aggregateErr, want) {
+					t.Errorf("aggregate error = %q, want it to contain %q", aggregateErr, want)
 				}
 			}
 
-			gotErr, _ := entry["error"].(string)
-			if !strings.Contains(gotErr, tt.wantErrContains) {
-				t.Errorf("error = %q, want it to contain %q", gotErr, tt.wantErrContains)
+			// Once the failure clears, a later RequestConnection retries and
+			// removes the remaining part of old-b.
+			backend.signalListErrs = nil
+			backend.deleteErrs = nil
+
+			if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+				t.Fatalf("retry CreateSession() error = %v", err)
+			}
+
+			if remaining := backend.remainingSessionIDs(); containsString(remaining, "old-b") {
+				t.Errorf("remaining sessions after retry = %v, want old-b removed", remaining)
 			}
 		})
+	}
+}
+
+func TestCreateSessionReturnsNewSessionWhenListingStaleSessionsFails(t *testing.T) {
+	t.Parallel()
+
+	logs := captureLog(t)
+	backend := newStaleSessionsBackend()
+	backend.sessionListErr = errors.New("session list unavailable")
+	repo := newTestRepository(backend)
+
+	sessionID, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID)
+	if err != nil {
+		t.Fatalf("CreateSession() error = %v, want nil", err)
+	}
+
+	if want := domain.SessionID("new-session"); sessionID != want {
+		t.Errorf("CreateSession() = %q, want %q", sessionID, want)
+	}
+
+	if batches := backend.snapshotDeleteBatches(); len(batches) != 0 {
+		t.Errorf("deleteBatches = %v, want none", batches)
+	}
+
+	entries := decodeLogEntries(t, logs)
+	if len(entries) != 1 {
+		t.Fatalf("log entries = %d, want 1", len(entries))
+	}
+
+	entry := entries[0]
+	if got, want := entry["severity"], "WARNING"; got != want {
+		t.Errorf("severity = %v, want %q", got, want)
+	}
+
+	if got, want := entry["message"], "cleaning up stale signaling sessions failed"; got != want {
+		t.Errorf("message = %v, want %q", got, want)
+	}
+
+	wantFields := map[string]string{
+		"tenant_id":      string(testTenantID),
+		"event_id":       string(testEventID),
+		"edge_device_id": string(testEdgeID),
+		"session_id":     "new-session",
+	}
+	for key, want := range wantFields {
+		if got := entry[key]; got != want {
+			t.Errorf("%s = %v, want %q", key, got, want)
+		}
+	}
+
+	gotErr, _ := entry["error"].(string)
+	if !strings.Contains(gotErr, "session list unavailable") {
+		t.Errorf("error = %q, want it to contain %q", gotErr, "session list unavailable")
+	}
+}
+
+func TestCreateSessionStopsSessionBatchFailureWithoutDeletingParents(t *testing.T) {
+	t.Parallel()
+
+	backend := newStaleSessionsBackend()
+	backend.deleteErr = errors.New("delete unavailable")
+	repo := newTestRepository(backend)
+
+	if _, err := repo.CreateSession(context.Background(), testTenantID, testEventID, testEdgeID); err != nil {
+		t.Fatalf("CreateSession() error = %v, want nil", err)
+	}
+
+	batches := backend.snapshotDeleteBatches()
+	if len(batches) != 2 {
+		t.Fatalf("delete batch count = %d, want 2 (one failed signals batch per session)", len(batches))
+	}
+
+	for _, batch := range batches {
+		for _, path := range batch {
+			if path == testSessions+"/old-a" || path == testSessions+"/old-b" {
+				t.Errorf("session document %q was deleted even though its signals batch failed", path)
+			}
+		}
+	}
+
+	if got, want := fmt.Sprint(backend.remainingSessionIDs()), fmt.Sprint([]string{"boundary-session", "fresh-other", "missing-created-at", "new-session", "old-a", "old-b"}); got != want {
+		t.Errorf("remaining sessions = %s, want %s", got, want)
 	}
 }
 
@@ -548,6 +938,16 @@ func TestFirestoreSessionBackendRejectsOversizedDeleteBatch(t *testing.T) {
 	}
 }
 
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+
+	return false
+}
+
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 
@@ -561,23 +961,53 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
-func decodeLogEntry(t *testing.T, logs *bytes.Buffer) map[string]any {
+func decodeLogEntries(t *testing.T, logs *bytes.Buffer) []map[string]any {
 	t.Helper()
 
-	line := strings.TrimSpace(logs.String())
-	if line == "" {
+	raw := strings.TrimSpace(logs.String())
+	if raw == "" {
 		t.Fatal("nothing was logged")
 	}
 
-	if strings.Contains(line, "\n") {
-		t.Fatalf("log = %q, want a single record", line)
+	lines := strings.Split(raw, "\n")
+	entries := make([]map[string]any, 0, len(lines))
+
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("unmarshal %q: %v", line, err)
+		}
+
+		entries = append(entries, entry)
 	}
 
-	var entry map[string]any
+	return entries
+}
 
-	if err := json.Unmarshal([]byte(line), &entry); err != nil {
-		t.Fatalf("unmarshal %q: %v", line, err)
+func findLogEntry(t *testing.T, entries []map[string]any, message string) map[string]any {
+	t.Helper()
+
+	var found map[string]any
+
+	for _, entry := range entries {
+		if entry["message"] != message {
+			continue
+		}
+
+		if found != nil {
+			t.Fatalf("multiple log entries with message %q", message)
+		}
+
+		found = entry
 	}
 
-	return entry
+	if found == nil {
+		t.Fatalf("no log entry with message %q in %v", message, entries)
+	}
+
+	return found
 }
