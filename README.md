@@ -21,6 +21,12 @@ go test ./...
 golangci-lint run
 ```
 
+Firestore エミュレータに対する結合テスト（`internal/infra/firestore` の `TestEdgeRepositoryFirestoreEmulator*`）は `FIRESTORE_EMULATOR_HOST` を設定したときだけ実行され、未設定ならスキップされる。`docker compose up -d firebase-emulator` でエミュレータを起動してから、ホストから次のように実行する。
+
+```bash
+FIRESTORE_EMULATOR_HOST=localhost:8081 go test ./internal/infra/firestore -run Emulator -count=1
+```
+
 ### Docker Compose での起動
 
 Docker Compose で開発サーバーと Firestore エミュレータを起動できる
