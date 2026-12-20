@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	gcpfirestore "cloud.google.com/go/firestore"
@@ -228,14 +229,19 @@ func (b firestoreSessionBackend) sessionDocuments(ctx context.Context, tenantID 
 
 	documents := make([]sessionDocument, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		documents = append(documents, sessionDocument{id: snapshot.Ref.ID, path: snapshot.Ref.Path, createdAt: time.Time{}})
+		documents = append(documents, sessionDocument{id: snapshot.Ref.ID, path: documentPath(snapshot.Ref), createdAt: time.Time{}})
 	}
 
 	return documents, nil
 }
 
 func (b firestoreSessionBackend) signalDocuments(ctx context.Context, sessionPath string, limit int) ([]string, error) {
-	snapshots, err := b.client.Doc(sessionPath).Collection(signalsCollection).
+	session := b.client.Doc(sessionPath)
+	if session == nil {
+		return nil, fmt.Errorf("invalid session document path %q", sessionPath)
+	}
+
+	snapshots, err := session.Collection(signalsCollection).
 		Limit(limit).
 		Documents(ctx).
 		GetAll()
@@ -245,7 +251,7 @@ func (b firestoreSessionBackend) signalDocuments(ctx context.Context, sessionPat
 
 	paths := make([]string, 0, len(snapshots))
 	for _, snapshot := range snapshots {
-		paths = append(paths, snapshot.Ref.Path)
+		paths = append(paths, documentPath(snapshot.Ref))
 	}
 
 	return paths, nil
@@ -262,7 +268,12 @@ func (b firestoreSessionBackend) deleteDocuments(ctx context.Context, paths []st
 
 	batch := b.client.Batch() //nolint:staticcheck // commit batches explicitly capped at Firestore's 500-write limit
 	for _, path := range paths {
-		batch.Delete(b.client.Doc(path))
+		doc := b.client.Doc(path)
+		if doc == nil {
+			return fmt.Errorf("invalid document path %q", path)
+		}
+
+		batch.Delete(doc)
 	}
 
 	if _, err := batch.Commit(ctx); err != nil {
@@ -277,4 +288,12 @@ func (b firestoreSessionBackend) sessionRef(tenantID domain.TenantID, eventID do
 		Collection(eventsCollection).Doc(string(eventID)).
 		Collection(edgeDevicesCollection).Doc(string(edgeID)).
 		Collection(sessionsCollection)
+}
+
+func documentPath(ref *gcpfirestore.DocumentRef) string {
+	if _, path, ok := strings.Cut(ref.Path, "/documents/"); ok {
+		return path
+	}
+
+	return ref.Path
 }

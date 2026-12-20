@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	gcpfirestore "cloud.google.com/go/firestore"
+	"google.golang.org/api/option"
+
 	"github.com/pj-hoakari/tolo-edge-bridge/internal/domain"
 	"github.com/pj-hoakari/tolo-edge-bridge/internal/logging"
 )
@@ -1083,4 +1086,52 @@ func findLogEntry(t *testing.T, entries []map[string]any, message string) map[st
 	}
 
 	return found
+}
+
+func TestDocumentPathIsRelativeToTheDatabaseRoot(t *testing.T) {
+	t.Parallel()
+
+	client, err := gcpfirestore.NewClient(context.Background(), "project", option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	t.Cleanup(func() { _ = client.Close() })
+
+	ref := client.Collection("tenants").Doc("t").Collection("sessions").Doc("s")
+
+	got := documentPath(ref)
+	if want := "tenants/t/sessions/s"; got != want {
+		t.Fatalf("documentPath() = %q, want %q", got, want)
+	}
+
+	if client.Doc(ref.Path) != nil {
+		t.Fatal("client.Doc() accepted the full resource name; the conversion is no longer needed")
+	}
+
+	if client.Doc(got) == nil {
+		t.Fatalf("client.Doc(%q) = nil, want a document reference", got)
+	}
+}
+
+func TestFirestoreSessionBackendRejectsInvalidPaths(t *testing.T) {
+	t.Parallel()
+
+	client, err := gcpfirestore.NewClient(context.Background(), "project", option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	t.Cleanup(func() { _ = client.Close() })
+
+	backend := firestoreSessionBackend{client: client}
+	invalid := "projects/project/databases/(default)/documents/tenants/t/sessions/s"
+
+	if _, err := backend.signalDocuments(context.Background(), invalid, 1); err == nil {
+		t.Error("signalDocuments() error = nil, want invalid path error")
+	}
+
+	if err := backend.deleteDocuments(context.Background(), []string{invalid}); err == nil {
+		t.Error("deleteDocuments() error = nil, want invalid path error")
+	}
 }
