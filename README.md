@@ -1,5 +1,10 @@
 # tolo-edge-bridge
 
+観測ページとカメラの間の WebRTC シグナリングを仲介するサービス（`tolo.edgebridge.v1`）  
+シグナリングに使う Firestore の文書を管理し、文書を読み書きするためのカスタムトークンを発行する。映像は中継しない  
+Service Gateway を経由せずに直接呼び出す  
+仕様は [docs/edge_bridge_spec.md](docs/edge_bridge_spec.md) にある
+
 ## 開発
 
 ### セットアップ
