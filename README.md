@@ -1,10 +1,15 @@
 # tolo-edge-bridge
 
+観測ページとカメラの間の WebRTC シグナリングを仲介するサービス（`tolo.edgebridge.v1`）  
+シグナリングに使う Firestore の文書を管理し、文書を読み書きするためのカスタムトークンを発行する。映像は中継しない  
+Service Gateway を経由せずに直接呼び出す  
+仕様は [docs/edge_bridge_spec.md](docs/edge_bridge_spec.md) にある
+
 ## 開発
 
 ### セットアップ
 
-mise を使用して開発環境をセットアップする
+mise を使用して開発環境をセットアップする  
 `mise install` の後処理で lefthook の pre-commit フック（シークレット検出と golangci-lint）が導入される
 
 ```bash
@@ -41,17 +46,26 @@ task up:build
 ```
 
 サーバーは `http://localhost:8080` で待ち受ける（停止は `task down`）
-`server` は `FIRESTORE_EMULATOR_HOST=firebase-emulator:8080` で compose 内の Firestore エミュレータ（プロジェクト `demo-tolo`）に接続する
-`fakeidp`（`http://localhost:8082`）は tolo-service-gateway の開発専用の偽 IdP で、`POST /token` の本文をそのまま claim にした `event_access` を検証なしで発行する。compose は tolo-service-gateway の git リポジトリをビルドコンテキストにして、コミットを固定した `fakeidp` ターゲットをビルドする
-`server` は `IDP_JWKS_URL=http://fakeidp:8080/oauth2/jwks` でこの偽 IdP の鍵を参照し、`console-ui` を console 役、`edge-page` を edge 役の client として受理する
-`server` は `FIREBASE_AUTH_EMULATOR_HOST=firebase-emulator:9099` で compose 内の Firebase Auth エミュレータを使い、カスタムトークンを署名なしで発行する
-エミュレータは `firebase-emulator/` の Dockerfile からビルドし、ホストへは Firestore を `localhost:8081`、Firebase Auth を `localhost:9099`、Emulator UI を `http://localhost:4000` で公開する。ホストの 8080 番はサーバーが使うので、Firestore は 8081 番にずらしている
-シグナリング文書のセキュリティルールは `firebase-emulator/firestore.rules` にあり、同じディレクトリの `firebase.json` が参照する。Firestore エミュレータはこのルールを読み込んで適用するので、`Authorization: Bearer owner`（Admin SDK 相当）以外の要求はルールに従う
-エミュレータとルールはこのリポジトリ専用で、置くのは Edge Bridge Service のシグナリング文書のルールだけになる。tolo-realtime、tolo-web、tolo はそれぞれ自分の `firebase-emulator/` を持つ
+
+`fakeidp`（`http://localhost:8082`）は tolo-service-gateway の開発専用の偽 IdP で、`POST /token` の本文をそのまま claim にした `event_access` を検証なしで発行する  
+compose は tolo-service-gateway の git リポジトリをビルドコンテキストにして、コミットを固定した `fakeidp` ターゲットをビルドする
+
+`server` は compose の中で次につなぐ
+
+- Firestore エミュレータ（`FIRESTORE_EMULATOR_HOST=firebase-emulator:8080`、プロジェクト `demo-tolo`）
+- Firebase Auth エミュレータ（`FIREBASE_AUTH_EMULATOR_HOST=firebase-emulator:9099`）。カスタムトークンは署名なしで発行する
+- `fakeidp` の鍵（`IDP_JWKS_URL=http://fakeidp:8080/oauth2/jwks`）。`console-ui` を console 役、`edge-page` を edge 役の client として受理する
+
+エミュレータは `firebase-emulator/` の Dockerfile からビルドし、ホストへは Firestore を `localhost:8081`、Firebase Auth を `localhost:9099`、Emulator UI を `http://localhost:4000` で公開する  
+ホストの 8080 番はサーバーが使うので、Firestore は 8081 番にずらしている
+
+シグナリング文書のセキュリティルールは `firebase-emulator/firestore.rules` にあり、同じディレクトリの `firebase.json` が参照する  
+Firestore エミュレータはこのルールを読み込んで適用するので、`Authorization: Bearer owner`（Admin SDK 相当）以外の要求はルールに従う  
+エミュレータとルールはこのリポジトリ専用で、置くのは Edge Bridge Service のシグナリング文書のルールだけである。tolo-realtime、tolo-web、tolo はそれぞれ自分の `firebase-emulator/` を持つ
 
 ### シナリオテスト（runn）
 
-[runn](https://github.com/k1LoW/runn) の runbook `scripts/dev/runbooks/signaling.yml` で、compose で起動したサーバーとエミュレータを通しで確認する
+[runn](https://github.com/k1LoW/runn) の runbook `scripts/dev/runbooks/signaling.yml` で、compose で起動したサーバーとエミュレータを通しで確認する  
 runn はホストに入れず、compose の `runn` サービス（profile `runn`）としてコンテナで動かす
 
 ```bash
@@ -71,25 +85,54 @@ runbook はエミュレータのデータを消し、`fakeidp` からトーク�
 - 接続用 client の `IssueFirestoreToken` は要求の `edge_device_id` と `session_id` を必須とし、対象セッションが存在してエッジ端末とイベントに属することを確かめる。欠落、形式不正、存在しないセッション、別のエッジ端末のセッションは `permission_denied` になる。管理 UI の console トークンも、要求に `edge_device_id` と `session_id` の両方があればそのセッションに束縛したトークンを得る。片方だけなら `permission_denied`、どちらもなければ従来どおりイベント全体のトークンを得る
 - 接続用 client と束縛を指定した管理 UI のカスタムトークンは `edge_device_id` と `session_id` を持ち、観測ページと ESP カメラのトークンは `edge_device_id` だけを持つ。束縛を指定しない管理 UI のトークンはどちらも持たない
 - トークンがない `IssueFirestoreToken` は `unauthenticated`、受理しない `client_id` のトークンは `permission_denied` になる
-- サインインで得た ID トークンを Firestore エミュレータの REST API に付けて、セキュリティルールを確かめる。edge 役と console 役は自分のセッションと signals を読め、signals は `from` が自分の役割で、フィールドが `from`、`payload`、`createdAt` だけで、`createdAt` がサーバー時刻（`REQUEST_TIME`）のときだけ作れる。カスタムトークンに `edge_device_id` がある場合はパスの `edgeDeviceId`、`session_id` がある場合はパスの `sessionId` と一致する必要があり、一致しないパスの読み書きと削除は拒否される。管理 UI の console トークンはイベント全体の sessions/signals を扱える。`from` の不一致、余分なフィールド、クライアントが決めた `createdAt`、signals の更新、セッションの作成と更新、edge 役による削除、別の tenant や event のパス、トークンなし、`expires_at` を過ぎたトークン、`token_use` が `signaling` でないトークン、コレクショングループクエリは拒否され、console 役は束縛されたセッションと signals を削除できる
+- サインインで得た ID トークンを Firestore エミュレータの REST API に付けて、セキュリティルールを確かめる
+  - edge 役と console 役は自分のセッションと signals を読める
+  - signals は、`from` が自分の役割で、フィールドが `from`、`payload`、`createdAt` だけで、`createdAt` がサーバー時刻（`REQUEST_TIME`）のときだけ作れる
+  - カスタムトークンに `edge_device_id` がある場合はパスの `edgeDeviceId`、`session_id` がある場合はパスの `sessionId` と一致する必要があり、一致しないパスの読み書きと削除は拒否される
+  - 管理 UI の console トークンはイベント全体の sessions/signals を扱える
+  - console 役は束縛されたセッションと signals を削除できる
+  - `from` の不一致、余分なフィールド、クライアントが決めた `createdAt`、signals の更新、セッションの作成と更新、edge 役による削除、別の tenant や event のパス、トークンなし、`expires_at` を過ぎたトークン、`token_use` が `signaling` でないトークン、コレクショングループクエリは拒否される
 - `edge_device_id` を持たない旧 edge トークンは、自端末・別端末の sessions/signals の読み取りと signals の作成を拒否される。束縛のない console トークンは引き続きイベント全体を扱える
 - signals の読み取り・作成・削除には親セッションの存在が必要になる。親削除後も signals 文書は残るが、edge・console・接続用 client による既存 signals の読み取り、新規作成、削除は拒否される
 - `expires_at` を過ぎたトークンはサーバーが発行しないので、runbook が edge 役の ID トークンの claim を写して `expires_at` を過去にした署名なし（`alg: none`）の JWT を作り、エミュレータに渡す。`token_use` が別の値のトークンも同じ方法で作る
 
 ### ESP32 カメラ（`events.stream`）
 
-`esp-edge-device` の ESP32-S3 ファームウェアは、IdP の Device Authorization Grant で
-`client_id` が `CAMERA_CLIENT_ID`、scope が `events.stream`、`edge_device_id` を持つ
-`event_access` を得て、このサービスを直接呼ぶ。起動時に `IssueFirestoreToken` を呼び、
-自分の `edge_device_id` に束縛された Firebase Auth のカスタムトークンを受け取る。
-その後は Firestore の `sessions` / `signals` を REST でポーリングして SDP を交換する。
-観測ページからカメラへの接続は `CONNECTION_CLIENT_ID` の接続用 client が行い、
-BFF が接続先カメラの `edge_device_id` に束縛して発行した `event_access` を使い、
-`RequestConnection` で作った `session_id` と接続先の `edge_device_id` を
-`IssueFirestoreToken` に渡す。手順は `esp-edge-device/docs/tolo-edge-bridge-20261102.md`
-を参照する。
+`esp-edge-device` の ESP32-S3 ファームウェアは、IdP の Device Authorization Grant で得た `event_access` を使い、このサービスを直接呼ぶ  
+この `event_access` は `client_id` が `CAMERA_CLIENT_ID`、scope が `events.stream` で、`edge_device_id` を持つ  
+ファームウェアは起動時に `IssueFirestoreToken` を呼び、自分の `edge_device_id` に束縛された Firebase Auth のカスタムトークンを受け取る  
+その後は Firestore の `sessions` / `signals` を REST でポーリングして SDP を交換する
 
-`RequestConnection` が新しいセッションを作ると、同じ `edge_device_id` 配下で `createdAt` が 5 分より古いセッション文書とその `signals` サブコレクションだけを新しいセッションの作成後に削除する。ちょうど 5 分前のセッションと、他のクライアントが同時に作成した新鮮なセッションは残す。5 分のしきい値はファームウェアとモックが古いセッションを無視する基準と揃えている。1 回の `RequestConnection` で掃除する古いセッションは古い順に最大 10 件、signals は合計最大 1000 件に抑え、残りは次回の呼び出しに回す。セッションごとに signals を Firestore の 500 書き込み上限以下のバッチで削除してからセッション文書を削除し、signal の一覧取得・削除に失敗したセッションは文書を残して他のセッションの掃除を続ける。削除は best-effort で、失敗しても新しいセッション ID は返し、tenant・event・edge・session とエラーを警告ログに残す。
+観測ページからカメラへの接続は `CONNECTION_CLIENT_ID` の接続用 client が行う  
+接続用 client は、BFF が接続先カメラの `edge_device_id` に束縛して発行した `event_access` を使い、`RequestConnection` で作った `session_id` と接続先の `edge_device_id` を `IssueFirestoreToken` に渡す  
+手順は `esp-edge-device/docs/tolo-edge-bridge-20261102.md` を参照する
+
+### 古いセッションの掃除
+
+`RequestConnection` は新しいセッションを作った後に、同じ `edge_device_id` 配下で `createdAt` が 5 分より古いセッション文書と、その `signals` サブコレクションを削除する
+
+- ちょうど 5 分前のセッションと、他のクライアントが同時に作成した新しいセッションは残す
+- 5 分のしきい値は、ファームウェアとモックが古いセッションを無視する基準とそろえている
+- 1 回の `RequestConnection` で掃除するのは、セッションが古い順に最大 10 件、signals が合計で最大 1000 件である。残りは次回の呼び出しに回す
+- セッションごとに signals を Firestore の 500 書き込み上限以下のバッチで削除してから、セッション文書を削除する
+- signals の一覧取得か削除に失敗したセッションは文書を残し、他のセッションの掃除を続ける
+- 削除は best-effort で、失敗しても新しいセッション ID を返し、tenant・event・edge・session とエラーを警告ログに残す
+
+### RPC の認可
+
+すべての RPC は、本文を読む前に `Authorization: Bearer` の `event_access` を検証し、`client_id` から役割を決める
+
+- `RequestConnection` は console 役だけが呼べる
+- `IssueFirestoreToken` は edge 役と console 役が呼べ、Firebase Auth のカスタムトークンを返す
+
+カスタムトークンの uid は `event_access` の `sub` で、カスタムクレームに `tenant_id`、`event_id`、役割（`peer_role`）、`exp`（`expires_at`、UNIX 秒）、用途（`token_use`、`signaling`）を持つ  
+`edge_device_id` と `session_id` は、役割ごとに次のように決まる
+
+- edge 役では、`event_access` の `edge_device_id` を写す
+- 接続用 client と、束縛を指定した管理 UI の console トークンでは、要求の `edge_device_id` と `session_id` を検証して写す
+- 束縛を指定しない管理 UI の console トークンは、どちらも持たない
+
+エラーコードは [docs/edge_bridge_spec.md](docs/edge_bridge_spec.md) のエラー節のとおり
 
 ### 環境変数
 
@@ -111,17 +154,17 @@ BFF が接続先カメラの `edge_device_id` に束縛して発行した `event
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | なし | どちらかを設定したときだけ OTLP/HTTP で span を export する。未設定ならトレーシングは無効 |
 | `OTEL_SERVICE_NAME` | `tolo-edge-bridge` | トレースの `service.name` |
 
-`CONSOLE_CLIENT_ID`、`EDGE_CLIENT_ID`、`CAMERA_CLIENT_ID`、`CONNECTION_CLIENT_ID` はすべて異なる値でなければならず、重複は設定エラーになる。
+`CONSOLE_CLIENT_ID`、`EDGE_CLIENT_ID`、`CAMERA_CLIENT_ID`、`CONNECTION_CLIENT_ID` はすべて異なる値でなければならず、重複は設定エラーになる
 
-ヘッダ・TLS・タイムアウトなどその他の `OTEL_EXPORTER_OTLP_*` は exporter がそのまま解釈する
+ヘッダ・TLS・タイムアウトなどその他の `OTEL_EXPORTER_OTLP_*` は exporter がそのまま解釈する  
 ログは標準出力へ 1 行 1 件の JSON で書き出す
-Firestore の認証はクライアントライブラリの Application Default Credentials に従う
-カスタムトークンの署名も Application Default Credentials に従う。サービスアカウントの鍵ファイルがない環境（Cloud Run など）では Admin SDK が IAM の `signBlob` で署名するため、実行サービスアカウントに `roles/iam.serviceAccountTokenCreator` が必要になる。認証情報がなければサーバーは起動しない
-全 RPC は本文を読む前に `Authorization: Bearer` の `event_access` を検証し、`client_id` から役割を決める。`RequestConnection` は console 役だけが呼べる。`IssueFirestoreToken` は edge 役と console 役が呼べ、`event_access` の `sub` を uid、`tenant_id`、`event_id`、役割（`peer_role`）、`exp`（`expires_at`、UNIX 秒）、用途（`token_use`、`signaling`）をカスタムクレームに持つ Firebase Auth のカスタムトークンを返す。edge 役では `event_access` の `edge_device_id` を写し、接続用 client と束縛を指定した管理 UI の console トークンでは要求の `edge_device_id` と `session_id` を検証して写す。束縛を指定しない管理 UI の console トークンはどちらも持たない。エラーコードは `docs/edge_bridge_spec.md` のエラー節のとおり
+
+Firestore の認証とカスタムトークンの署名は、Application Default Credentials に従う。認証情報がなければサーバーは起動しない  
+サービスアカウントの鍵ファイルがない環境（Cloud Run など）では Admin SDK が IAM の `signBlob` で署名するため、実行サービスアカウントに `roles/iam.serviceAccountTokenCreator` が必要になる
 
 ### トレースの確認（Jaeger）
 
-監視スタックはオーバーライドファイル `compose.o11y.yml` を重ねたときだけ有効になる
+監視スタックはオーバーライドファイル `compose.o11y.yml` を重ねたときだけ有効になる  
 Jaeger が起動し、`server` に OTLP エクスポート用の環境変数（`OTEL_EXPORTER_OTLP_ENDPOINT` など）がセットされる
 
 ```bash
@@ -137,12 +180,12 @@ Jaeger UI は `http://localhost:16686`（停止は `task down:o11y`）
 
 ### connect-es の生成
 
-connect-es の生成（`task proto:gen:es`）はリリース時に CI で行う
+connect-es の生成（`task proto:gen:es`）はリリース時に CI で行う  
 ローカルで実行する場合は `clients/connect-es` の依存（`npm i`）を導入する必要がある
 
 ## proto アーティファクトの利用
 
-`.proto` は [ORAS](https://oras.land) で OCI アーティファクト化され、GitHub Container Registry に公開される
+`.proto` は [ORAS](https://oras.land) で OCI アーティファクト化され、GitHub Container Registry に公開される  
 アーティファクト名: `ghcr.io/<owner>/<repo>-proto`
 
 ### 取得（pull）
