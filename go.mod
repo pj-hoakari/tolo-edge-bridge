@@ -1,6 +1,6 @@
 module github.com/pj-hoakari/tolo-edge-bridge
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	connectrpc.com/connect/v2/cmd/protoc-gen-connect-go
